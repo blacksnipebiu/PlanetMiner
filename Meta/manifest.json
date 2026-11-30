@@ -1,6 +1,6 @@
 {
   "name": "PlanetMiner",
-  "version_number": "3.1.8",
+  "version_number": "3.1.9",
   "website_url": "",
   "description": "The station can mine the minerals of the entire planet\n【星球矿机】运输站能够挖取整个星球的矿物",
   "dependencies": [
