@@ -10,6 +10,7 @@ Dyson Sphere Program (戴森球计划) 的 BepInEx 插件，自动在星际运�
 - **石油产量累计**：石油产量支持小数累计，精确结算整数产出
 - **行星半径限制**：可选限制仅在小型星球生效（默认 100 半径）
 - **Weaver 兼容**：检测并兼容 Weaver 优化模组的矿脉状态
+- **SampleAndHoldSim / Planet Freeze 兼容**：配合 [SampleAndHoldSim](https://github.com/starfi5h/DSP_Mod/tree/master/SampleAndHoldSim)（隔帧模拟）时，远处星球在空闲帧错过的采矿会补上，产量统计不再被算成 N 倍；配合 [Planet Freeze](https://github.com/luojiesi/PlanetFreeze)（整星冻结）时，被冻结的星球照常采矿
 
 ## 安装
 

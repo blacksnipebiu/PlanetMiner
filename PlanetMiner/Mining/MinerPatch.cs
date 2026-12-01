@@ -9,6 +9,48 @@ namespace PlanetMiner
     /// </summary>
     public static class MinerPatch
     {
+        /// <summary>
+        /// Entry for Planet Freeze (based on SampleAndHoldSim), which calls it (by reflection) every tick for each frozen
+        /// factory: such a factory never runs GameTickLabResearchMode, so the postfix below never fires for it. Same work as
+        /// the postfix (due passes counted by gameTick, veins, energy, fuel). What it mines is registered in the production
+        /// statistics as it happens (Planet Freeze's StatDivisor is 1 for a frozen factory, and it leaves mining out of the
+        /// measured average: see <see cref="TakeMined"/>).
+        /// </summary>
+        public static void MineFrozenFactory(FactorySystem factorySystem)
+        {
+            Miner(factorySystem);
+        }
+
+        /// <summary>
+        /// Entry for Planet Freeze: adds to <paramref name="into"/> what this mod mined in factory
+        /// <paramref name="factoryIndex"/> since the last call (item id -> items, as mined, before any statistics divisor)
+        /// and forgets it. Planet Freeze subtracts it from a measured factory's statistics, so the frozen average does not keep
+        /// reporting mining that stops when the slots are full. Returns whether anything was added.
+        /// </summary>
+        public static bool TakeMined(int factoryIndex, Dictionary<int, long> into)
+        {
+            FactoryState state = FactoryStates.Get(factoryIndex);
+            lock (state.SyncRoot)
+            {
+                if (state.MinedLog.Count == 0)
+                {
+                    return false;
+                }
+
+                if (into != null)
+                {
+                    foreach (KeyValuePair<int, long> kv in state.MinedLog)
+                    {
+                        into.TryGetValue(kv.Key, out long v);
+                        into[kv.Key] = v + kv.Value;
+                    }
+                }
+
+                state.MinedLog.Clear();
+                return true;
+            }
+        }
+
         [HarmonyPostfix]
         [HarmonyPatch(typeof(FactorySystem), "GameTickLabResearchMode")]
         private static void Miner(FactorySystem __instance)
@@ -55,7 +97,11 @@ namespace PlanetMiner
 
             int factoryIndex = factory.index;
             long tick = GameMain.gameTick;
-            if ((tick + factoryIndex) % interval != 0)
+
+            // With SampleAndHoldSim a remote factory is called only every N-th tick: the passes are counted instead of
+            // tested on this tick alone (see SampleAndHoldCompat). Without it: the vanilla test, unchanged.
+            bool sampleAndHold = SampleAndHoldCompat.Available;
+            if (!sampleAndHold && (tick + factoryIndex) % interval != 0)
             {
                 return;
             }
@@ -75,7 +121,6 @@ namespace PlanetMiner
             lock (state.SyncRoot)
             {
                 FactoryStates.Prepare(state, factory, __instance.planet.id);
-                VeinData[] veinPool = state.VeinPool;
 
                 int[] productRegister = null;
                 if (GameMain.statistics != null && GameMain.statistics.production != null)
@@ -88,6 +133,39 @@ namespace PlanetMiner
                     }
                 }
 
+                if (!sampleAndHold)
+                {
+                    MinePass(__instance, history, factory, transport, state, productRegister, tick, interval, 1, true);
+                    return;
+                }
+
+                int due = SampleAndHoldCompat.DuePasses(ref state.LastPass, ref state.LastInterval, tick, factoryIndex, interval, out long firstPass);
+                if (due <= 0)
+                {
+                    return;
+                }
+
+                int statRepeat = SampleAndHoldCompat.StatRepeat(factory, planet);
+                for (int p = 0; p < due; p++)
+                {
+                    long passTick = SampleAndHoldCompat.PassTick(firstPass + p, interval, factoryIndex);
+                    // Negative counts are SampleAndHoldSim's own replay debt (it allows down to -64 N): leave them.
+                    MinePass(__instance, history, factory, transport, state, productRegister, passTick, interval, statRepeat, false);
+                }
+            }
+        }
+
+        /// <summary>
+        /// One mining pass over every station of the factory, as of <paramref name="tick"/> (a tick where
+        /// tick + factory index is a multiple of <paramref name="interval"/>). <paramref name="statRepeat"/> is how many
+        /// times the production statistics will count what is registered now (1 without SampleAndHoldSim).
+        /// </summary>
+        private static void MinePass(FactorySystem __instance, GameHistoryData history, PlanetFactory factory, PlanetTransport transport,
+            FactoryState state, int[] productRegister, long tick, int interval, int statRepeat, bool clampNegative)
+        {
+            {
+                float miningSpeedScale = history.miningSpeedScale;
+                VeinData[] veinPool = state.VeinPool;
                 int waterItemId = __instance.planet.waterItemId;
                 float miningCostRate = history.miningCostRate;
                 long energyPerItem = PlanetMiner.EnergyPerItemEnabled
@@ -120,7 +198,7 @@ namespace PlanetMiner
                     for (int k = 0; k < storage.Length; k++)
                     {
                         StationStore slot = storage[k];
-                        if (slot.count < 0)
+                        if (clampNegative && slot.count < 0)
                         {
                             slot.count = 0;
                             storage[k].count = 0;
@@ -232,7 +310,7 @@ namespace PlanetMiner
                             }
 
                             storage[k].count += addInt;
-                            VeinMining.AddProductStat(productRegister, itemId, addInt);
+                            AddStat(productRegister, state, statRepeat, itemId, addInt);
                             station.energy -= payPerItem ? addInt * energyPerItem : PlanetMiner.uesEnergy;
                         }
                         else if (itemId == waterItemId)
@@ -249,7 +327,7 @@ namespace PlanetMiner
                             }
 
                             storage[k].count += 100;
-                            VeinMining.AddProductStat(productRegister, itemId, 100);
+                            AddStat(productRegister, state, statRepeat, itemId, 100);
                             station.energy -= PlanetMiner.uesEnergy;
                         }
                     }
@@ -257,6 +335,45 @@ namespace PlanetMiner
 
                 state.CostFrac = costFrac;
             }
+        }
+
+        /// <summary>
+        /// Registers mined items in the production statistics. statRepeat 1 with nothing carried is the vanilla path;
+        /// otherwise only 1/statRepeat is registered (SampleAndHoldSim counts it statRepeat times) and the rest carried;
+        /// statRepeat 0 registers nothing (older Planet Freeze builds for a frozen factory). With Planet Freeze every
+        /// mined amount is also logged for <see cref="TakeMined"/>.
+        /// </summary>
+        private static void AddStat(int[] productRegister, FactoryState state, int statRepeat, int itemId, int amount)
+        {
+            if (SampleAndHoldCompat.HasFreeze)
+            {
+                state.MinedLog.TryGetValue(itemId, out long logged);
+                state.MinedLog[itemId] = logged + amount;
+            }
+
+            if (statRepeat == 0)
+            {
+                return; // PlanetFreeze: frozen factory, its registers are set from the measured average
+            }
+
+            if (statRepeat <= 1 && state.StatCarry.Count == 0)
+            {
+                VeinMining.AddProductStat(productRegister, itemId, amount);
+                return;
+            }
+
+            state.StatCarry.TryGetValue(itemId, out int carry);
+            int registered = SampleAndHoldCompat.ScaleStat(ref carry, amount, statRepeat);
+            if (carry == 0)
+            {
+                state.StatCarry.Remove(itemId);
+            }
+            else
+            {
+                state.StatCarry[itemId] = carry;
+            }
+
+            VeinMining.AddProductStat(productRegister, itemId, registered);
         }
 
         /// <summary>

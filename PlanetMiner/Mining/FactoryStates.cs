@@ -18,6 +18,15 @@ namespace PlanetMiner
         public int PlanetId;
         public double CostFrac;
         public bool RebuildRequested = true;
+
+        // SampleAndHoldSim only (see SampleAndHoldCompat): last mining pass done, the interval it was counted in,
+        // and per item the mined amount not yet registered in the production statistics.
+        public long LastPass = long.MinValue;
+        public int LastInterval;
+        public readonly Dictionary<int, int> StatCarry = new Dictionary<int, int>();
+
+        /// <summary>Planet Freeze only: items mined since Planet Freeze last took them (item id -> amount).</summary>
+        public readonly Dictionary<int, long> MinedLog = new Dictionary<int, long>();
     }
 
     internal struct OilFractionState
@@ -59,6 +68,9 @@ namespace PlanetMiner
                 state.CostFrac = 0.0;
                 state.OilFractions.Clear();
                 state.RebuildRequested = true;
+                state.LastPass = long.MinValue;
+                state.LastInterval = 0;
+                state.StatCarry.Clear();
             }
 
             if (state.RebuildRequested)
